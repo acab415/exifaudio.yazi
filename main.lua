@@ -1,163 +1,288 @@
+
 local M = {}
 
-function GetPath(str)
-	local sep = '/'
-	if ya.target_family() == "windows" then
-		sep = '\\'
+local function GetPath(str)
+	local sep = ya.target_family() == "windows" and "\\" or "/"
+	return str:match("(.*" .. sep .. ")")
+end
+
+local function Exiftool(file)
+	return Command("exiftool")
+		:arg {
+			"-a", "-q", "-q", "-S", "-all",
+			tostring(file),
+		}
+		:stdout(Command.PIPED)
+		:stderr(Command.NULL)
+		:spawn()
+end
+
+local function Mediainfo(file, cache_dir)
+	return Command("mediainfo")
+		:arg {
+			"--Output=file://" .. cache_dir .. "mediainfo.txt",
+			tostring(file),
+		}
+		:stdout(Command.PIPED)
+		:stderr(Command.NULL)
+		:spawn()
+end
+
+local function GetLyricsStatus(value)
+	if not value or value == "" then
+		return "No lyrics"
 	end
-    return str:match("(.*"..sep..")")
+
+	if value:match("%[%d%d:%d%d[%.:]%d%d%]") then
+		return "Synced"
+	end
+
+	return "Unsynced"
 end
 
-function Exiftool(...)
-	local child = Command("exiftool")
-		:arg{
-			"-q", "-q", "-S", "-Title", "-SortName",
-			"-TitleSort", "-TitleSortOrder", "-Artist",
-			"-SortArtist", "-ArtistSort", "-PerformerSortOrder",
-			"-Album", "-SortAlbum", "-AlbumSort", "-AlbumSortOrder",
-			"-AlbumArtist", "-SortAlbumArtist", "-AlbumArtistSort",
-			"-AlbumArtistSortOrder", "-Genre", "-TrackNumber",
-			"-Year", "-Duration", "-SampleRate", 
-			"-AudioSampleRate", "-AudioBitrate", "-AvgBitrate",
-			"-Channels", "-AudioChannels", tostring(...),
-		}
-		:stdout(Command.PIPED)
-		:stderr(Command.NULL)
-		:spawn()
-	return child
+local function Prettify(metadata)
+	local labels = {
+		title = "Track Title:",
+		artist = "Artist:",
+		album = "Album:",
+		albumartist = "Album Artist:",
+		genre = "Genre:",
+
+		tracknumber = "Track Number:",
+		tracktotal = "Track Total:",
+		year = "Year:",
+		duration = "Duration:",
+		composer = "Composer:",
+		lyrics = "Lyrics:",
+
+		releasetype = "Release Type:",
+		compilation = "Compilation:",
+		releasecountry = "Release Country:",
+		disc = "CD Number:",
+		discnumber = "CD Number:",
+		disctotal = "CD Total:",
+		label = "Label:",
+		language = "Language:",
+		media = "Media:",
+
+		filesize = "File Size:",
+		filemodifydate = "File Modification Date/Time:",
+		filetype = "File Type:",
+		audiobitrate = "Bitrate:",
+		avgbitrate = "Average Bitrate:",
+		bitspersample = "Bits Per Sample:",
+		channels = "Channels:",
+		audiochannels = "Channels:",
+	}
+
+	local tag, value = metadata:match("^([^:]+):%s*(.-)%s*$")
+
+	if not tag then
+		return nil, nil
+	end
+
+	local normalized = tag:lower():gsub("[%s_%-]", "")
+
+	if normalized == "lyrics" then
+		return "Lyrics:", GetLyricsStatus(value)
+	end
+
+	local label = labels[normalized]
+
+	if not label or value == "" then
+		return nil, nil
+	end
+
+	return label, value
 end
 
-function Mediainfo(...)
-	local file, cache_dir = ...
-	local template = cache_dir.."mediainfo.txt"
-	local child = Command("mediainfo")
-		:arg{
-			"--Output=file://"..template, tostring(file)
-		}
-		:stdout(Command.PIPED)
-		:stderr(Command.NULL)
-		:spawn()
-	return child
+local function ReadMetadata(child)
+	local rows = {}
+	local genres = {}
+	local genre_index = nil
+	local seen = {}
+
+	while true do
+		local line, event = child:read_line()
+
+		if event == 1 then
+			return nil
+		elseif event ~= 0 then
+			break
+		end
+
+		local title, value = Prettify(line)
+
+		if title and value then
+			if title == "Genre:" then
+				if not seen["Genre:" .. value] then
+					seen["Genre:" .. value] = true
+					table.insert(genres, value)
+				end
+
+				if not genre_index then
+					genre_index = #rows + 1
+					table.insert(rows, {
+						title = "Genre:",
+						value = "",
+						group = 2,
+					})
+				end
+			else
+				local key = title .. value
+
+				if not seen[key] then
+					seen[key] = true
+
+					local technical =
+						title == "File Size:"
+						or title == "File Modification Date/Time:"
+						or title == "File Type:"
+						or title == "Bitrate:"
+						or title == "Average Bitrate:"
+						or title == "Bits Per Sample:"
+						or title == "Channels:"
+
+					local group = technical and 3 or 2
+
+					if title == "Track Title:" then
+						group = 1
+					end
+
+					table.insert(rows, {
+						title = title,
+						value = value,
+						group = group,
+					})
+				end
+			end
+		end
+	end
+
+	if genre_index then
+		rows[genre_index].value = table.concat(genres, "; ")
+	end
+
+	local ordered = {}
+
+	for group = 1, 3 do
+		for _, item in ipairs(rows) do
+			if item.group == group then
+				table.insert(ordered, item)
+			end
+		end
+	end
+
+	return ordered
+end
+
+local function MakeLines(items, first, last)
+	local lines = {}
+
+	for i = first, last do
+		local item = items[i]
+
+		if item then
+			table.insert(lines, ui.Line {
+				ui.Span(item.title .. " "):bold(),
+				ui.Span(item.value),
+			})
+		end
+	end
+
+	return ui.Text(lines):wrap(ui.Wrap.YES)
 end
 
 function M:peek(job)
 	local cache = ya.file_cache(job)
+
 	if not cache then
 		return
 	end
 
-	-- Get cache dir to find the mediainfo template file
 	local cache_dir = GetPath(tostring(cache))
 
-	-- Try mediainfo, otherwise use exiftool
-	local status, child = pcall(Mediainfo, job.file.url, cache_dir)
+	local status, child = pcall(Exiftool, job.file.url)
+
 	if not status or child == nil then
-		status, child = pcall(Exiftool, job.file.url)
+		status, child = pcall(Mediainfo, job.file.url, cache_dir)
+
 		if not status or child == nil then
-			local error = ui.Line { ui.Span("Make sure exiftool is installed and in your PATH") }
-			local p = ui.Text(error):area(job.area):wrap(ui.Wrap.YES)
+			local error = ui.Line {
+				ui.Span("Make sure exiftool or mediainfo is installed and in your PATH")
+			}
+
+			local p = ui.Text(error)
+				:area(job.area)
+				:wrap(ui.Wrap.YES)
+
 			ya.preview_widget(job, { p })
 			return
 		end
 	end
 
-	local limit = job.area.h
-	local i, metadata = 0, {}
-	repeat
-		local next, event = child:read_line()
-		if event == 1 then
-			return self:fallback_to_builtin()
-		elseif event ~= 0 then
-			break
-		end
+	local metadata = ReadMetadata(child)
 
-		i = i + 1
-		if i > job.skip then
-			local m_title, m_tag = Prettify(next)
-			if m_title ~= "" and m_tag ~= "" then
-				local ti = ui.Span(m_title):bold()
-				local ta = ui.Span(m_tag)
-				table.insert(metadata, ui.Line{ti, ta})
-				table.insert(metadata, ui.Line{})
-			end
-		end
-	until i >= job.skip + limit
+	if not metadata then
+		return self:fallback_to_builtin()
+	end
 
-	local p = ui.Text(metadata):area(job.area):wrap(ui.Wrap.YES)
-	ya.preview_widget(job, { p })
+	-- Cover art occupies the upper half
+	local image_height = math.floor(job.area.h / 2)
+	local metadata_height = job.area.h - image_height
 
-	local cover_width = job.area.w / 2 - 5
-	local cover_height = (job.area.h / 4) + 3
-
-	local bottom_right = ui.Rect {
-		x = job.area.right - cover_width,
-		y = job.area.bottom - cover_height,
-		w = cover_width,
-		h = cover_height,
+	local image_area = ui.Rect {
+		x = job.area.x,
+		y = job.area.y,
+		w = job.area.w,
+		h = image_height,
 	}
+
+	-- Split metadata into two columns, preserving order
+	local half = math.ceil(#metadata / 2)
+	local left_items = {}
+	local right_items = {}
+
+	for i = 1, half do
+		table.insert(left_items, metadata[i])
+	end
+
+	for i = half + 1, #metadata do
+		table.insert(right_items, metadata[i])
+	end
+
+	local column_width = math.floor(job.area.w / 2)
+
+	local left_area = ui.Rect {
+		x = job.area.x,
+		y = job.area.y + image_height,
+		w = column_width,
+		h = metadata_height,
+	}
+
+	local right_area = ui.Rect {
+		x = job.area.x + column_width,
+		y = job.area.y + image_height,
+		w = job.area.w - column_width,
+		h = metadata_height,
+	}
+
+	local left = MakeLines(left_items, 1, #left_items)
+		:area(left_area)
+
+	local right = MakeLines(right_items, 1, #right_items)
+		:area(right_area)
+
+	ya.preview_widget(job, { left, right })
 
 	if self:preload(job) == true then
-		ya.image_show(cache, bottom_right)
+		ya.image_show(cache, image_area)
 	end
-end
-
-function Prettify(metadata)
-	local substitutions = {
-		Sortname = "Sort Title:",
-		SortName = "Sort Title:",
-		TitleSort = "Sort Title:",
-		TitleSortOrder = "Sort Title:",
-		ArtistSort = "Sort Artist:",
-		SortArtist = "Sort Artist:",
-		Artist = "Artist:",
-		ARTIST = "Artist:",
-		PerformerSortOrder = "Sort Artist:",
-		SortAlbumArtist = "Sort Album Artist:",
-		AlbumArtistSortOrder = "Sort Album Artist:",
-		AlbumArtistSort = "Sort Album Artist:",
-		AlbumSortOrder = "Sort Album:",
-		AlbumSort = "Sort Album:",
-		SortAlbum = "Sort Album:",
-		Album = "Album:",
-		ALBUM = "Album:",
-		AlbumArtist = "Album Artist:",
-		Genre = "Genre:",
-		GENRE = "Genre:",
-		TrackNumber = "Track Number:",
-		Year = "Year:",
-		Duration = "Duration:",
-		AudioBitrate = "Bitrate:",
-		AvgBitrate = "Average Bitrate:",
-		AudioSampleRate = "Sample Rate:",
-		SampleRate = "Sample Rate:",
-		AudioChannels = "Channels:"
-	}
-
-	for k, v in pairs(substitutions) do
-		metadata = metadata:gsub(tostring(k)..":", v, 1)
-	end
-
-	-- Separate the tag title from the tag data
-	local t={}
-	for str in string.gmatch(metadata , "([^"..":".."]+)") do
-		if str ~= "\n" then
-			table.insert(t, str)
-		else
-			table.insert(t, nil)
-		end
-	end
-
-	-- Add back semicolon to title, rejoin tag data if it happened to contain a semicolon
-	local title, tag_data = "", ""
-	if t[1] ~= nil then
-		title, tag_data = t[1]..":", table.concat(t, ":", 2)
-	end
-	return title, tag_data
-
 end
 
 function M:seek(job)
 	local h = cx.active.current.hovered
+
 	if h and h.url == job.file.url then
 		ya.manager_emit("peek", {
 			tostring(math.max(0, cx.active.preview.skip + job.units)),
@@ -168,48 +293,28 @@ end
 
 function M:preload(job)
 	local cache = ya.file_cache(job)
+
 	if not cache or fs.cha(cache) then
 		return true
 	end
 
-	local mediainfo_template = 'General;"\
-$if(%Track%,Title: %Track%,)\
-$if(%Track/Sort%,Sort Title: %Track/Sort%,)\
-$if(%Title/Sort%,Sort Title: %Title/Sort%,)\
-$if(%TITLESORT%,Sort Title: %TITLESORT%,)\
-$if(%Performer%,Artist: %Performer%,)\
-$if(%Performer/Sort%,Sort Artist: %Performer/Sort%,)\
-$if(%ARTISTSORT%,Sort Artist: %ARTISTSORT%,)\
-$if(%Album%,Album: %Album%,)\
-$if(%Album/Sort%,Sort Album: %Album/Sort%)\
-$if(%ALBUMSORT%,Sort Album: %ALBUMSORT%)\
-$if(%Album/Performer%,Album Artist: %Album/Performer%)\
-$if(%Album/Performer/Sort%,Sort Album Artist: %Album/Performer/Sort%)\
-$if(%Genre%,Genre: %Genre%)\
-$if(%Track/Position%,Track Number: %Track/Position%)\
-$if(%Recorded_Date%,Year: %Recorded_Date%)\
-$if(%Duration/String%,Duration: %Duration/String%)\
-$if(%BitRate/String%,Bitrate: %BitRate/String%)\
-"\
-Audio;"Sample Rate: %SamplingRate%\
-Channels: %Channel(s)%"\
-'
-
-	-- Write the mediainfo template file into yazi's cache dir
-	local cache_dir = GetPath(tostring(cache))
-	fs.write(Url(cache_dir.."mediainfo.txt"), mediainfo_template)
-
 	local output = Command("exiftool")
-		:arg{ "-b", "-CoverArt", "-Picture", tostring(job.file.url) }
+		:arg {
+			"-b",
+			"-CoverArt",
+			"-Picture",
+			tostring(job.file.url),
+		}
 		:stdout(Command.PIPED)
 		:stderr(Command.PIPED)
 		:output()
 
 	if not output then
-		return true, Err("Couldn't extract cover art, error: %s", err)
+		return true, Err("Couldn't extract cover art")
 	end
 
 	return fs.write(cache, output.stdout) and true or false
 end
 
 return M
+
